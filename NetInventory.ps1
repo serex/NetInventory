@@ -342,6 +342,57 @@ $devices  = @(foreach ($h in $hosts) {
 })
 $devices | Format-Table IP, Role, Hostname, NetBIOS, OpenPorts -AutoSize | Out-Host
 
+# ---------- 4б. Офлайн-аналіз відомих ризиків ----------
+# Жодних атак: робимо висновки лише з уже зібраних даних (виробник, порти, банери,
+# сертифікати) та з локальних налаштувань цього ПК. Посилання на CVE — довідкові.
+Write-Host "    Відомі ризики (офлайн-аналіз)..." -ForegroundColor Yellow
+function Add-Risk($lvl, $ip, $port, $note) { $risks.Add([pscustomobject]@{ Level = $lvl; IP = $ip; Port = $port; Note = $note }) }
+foreach ($d in $devices) {
+    $o    = @("$($d.OpenPorts)" -split ', ' | Where-Object { $_ } | ForEach-Object { [int]$_ })
+    $web  = @($o | Where-Object { $_ -in 80, 443, 8000, 8080, 8443 })
+    $hint = "$($d.Vendor) $($d.UPnP) $($d.HTTP_Server) $($d.HTTP_Title)"
+    if ($d.Role -eq "Камера/відеореєстратор" -and $web.Count) {
+        if ($hint -match 'Hikvision|Hangzhou') {
+            Add-Risk "Перевірити" $d.IP 0 "Камера Hikvision з відкритим вебінтерфейсом. У старих прошивках відомі критичні вади (CVE-2021-36260, CVE-2017-7921). Оновіть прошивку, поставте надійний пароль і не відкривайте камеру в інтернет"
+        } elseif ($hint -match 'Dahua') {
+            Add-Risk "Перевірити" $d.IP 0 "Камера Dahua з відкритим вебінтерфейсом. У старих прошивках відома вада обходу автентифікації (CVE-2021-33044). Оновіть прошивку і поставте надійний пароль"
+        } else {
+            Add-Risk "Перевірити" $d.IP 0 "Камера з відкритим вебінтерфейсом. Оновіть прошивку, поставте надійний пароль і не відкривайте її в інтернет"
+        }
+    }
+    if ($o -contains 554 -or $o -contains 8554) {
+        Add-Risk "Перевірити" $d.IP 554 "Відкритий потік RTSP. Переконайтеся, що перегляд відео захищений паролем"
+    }
+    if ($d.IP -eq $gw -and ($o -contains 80) -and -not ($o -contains 443)) {
+        Add-Risk "Перевірити" $d.IP 80 "Адмінка роутера доступна лише по HTTP, без шифрування. Увімкніть HTTPS, якщо роутер це вміє"
+    }
+    if (($o -contains 8291) -and ($d.Vendor -match 'Routerboard|MikroTik')) {
+        Add-Risk "Перевірити" $d.IP 8291 "MikroTik Winbox. Оновіть RouterOS: у старих версіях є відома вада (CVE-2018-14847)"
+    }
+    if ($d.UPnP) {
+        Add-Risk "Довідково" $d.IP 0 "Пристрій відповідає по UPnP/SSDP. UPnP може сам відкривати порти в інтернет; якщо він не потрібен, вимкніть його на роутері"
+    }
+}
+# Самоаудит цього ПК: лише читання локальних налаштувань
+$me = $devices | Where-Object { $_.IP -eq $myIP } | Select-Object -First 1
+if ($me) {
+    try {
+        if ((Get-SmbServerConfiguration -ErrorAction Stop).EnableSMB1Protocol) {
+            Add-Risk "Високий" $myIP 445 "На цьому ПК увімкнено застарілий SMBv1. Вимкніть його: Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol"
+        }
+    } catch {}
+    if ($open[$myIP] -contains 3389) {
+        try {
+            $nla = (Get-ItemProperty "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name UserAuthentication -ErrorAction Stop).UserAuthentication
+            if ($nla -ne 1) { Add-Risk "Перевірити" $myIP 3389 "RDP увімкнено без перевірки на рівні мережі (NLA). Увімкніть NLA у властивостях віддаленого робочого стола" }
+        } catch {}
+    }
+    try {
+        $offp = @(Get-NetFirewallProfile -ErrorAction Stop | Where-Object { -not $_.Enabled } | ForEach-Object { $_.Name })
+        if ($offp.Count) { Add-Risk "Перевірити" $myIP 0 "Брандмауер Windows вимкнено для профілю: $($offp -join ', '). Увімкніть його" }
+    } catch {}
+}
+
 # ---------- 5. Порівняння з попереднім сканом ----------
 Write-Host "5/6 Порівняння та молекули..." -ForegroundColor Yellow
 $changes  = New-Object Collections.Generic.List[object]
@@ -521,12 +572,12 @@ svg{width:100%;height:auto}svg text{text-anchor:middle;dominant-baseline:central
 $verdict
 <h2>Карта мережі</h2><p>Натисни на кружечок, щоб побачити пристрій. Червоний: високий ризик, помаранчевий: перевірити, синій: зауважень немає.</p>
 <div class="map"><div>$overview</div><aside id="panel" aria-live="polite"><h3>Пристрій</h3><p>Вибери пристрій на карті.</p></aside></div>
-<h2>Що зробити</h2><ul class="adv">$advice</ul>
+<h2>Що зробити</h2><p>Поради зроблено за зібраними даними (банери, порти, сертифікати) та локальними налаштуваннями цього ПК. Пристрої не атакуються. Посилання на CVE — довідкові: вони означають, що для такого типу пристрою відомі вади, а не що саме цей пристрій зламаний.</p><ul class="adv">$advice</ul>
 <h2>Що змінилося</h2>$(ConvertTo-Table ($changes | ForEach-Object { $_ } | Select-Object @{n='Зміна';e={$_.Change}}, IP, @{n='Деталі';e={$_.Details}}) $chgEmpty)
 <h2>Пристрої</h2><input id="q" type="search" placeholder="Пошук: IP, назва, виробник, порт" aria-label="Пошук пристроїв"><div id="dev">$(ConvertTo-Table $devTable "Немає.")</div>
 <h2>Молекули за типами</h2><p>Центр: тип пристрою. Сині атоми: пристрої. Малі атоми: відкриті порти.</p><div class="m">$molecules</div>
 <h2>Усі відкриті порти</h2>$(ConvertTo-Table $portRows "Відкритих портів немає.")
-<p>Тип і система є припущеннями за портами, виробником і відповідями. Карта показує логічні групи, а не кабелі. Перевіряються лише поширені TCP-порти.</p>
+<p>Тип і система є припущеннями за портами, виробником і відповідями. Карта показує логічні групи, а не кабелі. Перевіряються лише поширені TCP-порти. Аналіз ризиків офлайновий і нічого не атакує: він лише зіставляє зібрані дані з відомими проблемами.</p>
 <script>const DATA = $data;
 $js</script></body></html>
 "@
