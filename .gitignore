@@ -1,0 +1,9 @@
+# Scan results contain private network data
+report_*.zip
+report.html
+scan.json
+devices.csv
+ports.csv
+risks.csv
+manuf.txt
+20*/

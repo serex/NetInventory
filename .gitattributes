@@ -1,0 +1,4 @@
+# CRLF is required by cmd.exe; keep files byte for byte
+*.bat -text
+*.ps1 -text
+*.ico binary
